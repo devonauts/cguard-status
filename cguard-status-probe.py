@@ -121,11 +121,15 @@ def probe(component, conf):
 
     def one():
         code, body, secs, err = fetch(component["url"], timeout)
-        body = body[:4000]
+        # La huella de página rota se busca sólo al principio (las páginas de
+        # error del borde son cortas y así un texto del blog no la dispara);
+        # el marcador, en todo el cuerpo: el <head> del sitio creció y desde
+        # 2026-12-18 el <title> quedaba pasado el byte 4000 (caída falsa de 12 días).
+        head = body[:4000]
         healthy_code = (200 <= code < 400) or (code in accept)
         if not healthy_code:
             return "down", f"{err or ('http ' + str(code))}", secs
-        if BROKEN.search(body) and code not in accept:
+        if BROKEN.search(head) and code not in accept:
             return "down", "página rota del borde", secs
         if markers and not any(m in body for m in markers):
             return "down", "respondió pero sin el contenido esperado", secs
@@ -142,7 +146,7 @@ def probe(component, conf):
     lan = None
     if component.get("lan") and state != "ok":
         code, body, lsecs, err = fetch(component["lan"], min(timeout, 6))
-        lan = "ok" if (200 <= code < 400 and (not marker or marker in body[:4000])) else "down"
+        lan = "ok" if (200 <= code < 400 and (not marker or marker in body)) else "down"
     return {"id": component["id"], "state": state, "detail": detail, "seconds": round(secs, 2), "lan": lan}
 
 
