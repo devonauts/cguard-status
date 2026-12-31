@@ -16,7 +16,10 @@ Dos modos, un solo fichero (así las reglas no se desincronizan):
 · MODO FUERA (--external): corre en GitHub Actions cada 5 minutos, desde fuera
   de la casa. Sondea las mismas piezas, comprueba que la página de la casa
   está fresca y escribe external.json (con su propia historia de 7 días).
-  Avisa por Telegram (sin pasar por la casa, que puede ser lo que está caído).
+  NO avisa a nadie:
+  desde 2026-12-31 los avisos salen sólo de la casa y sólo a C Chat (regla de
+  la oficina desde 2026-12-17: nada a Telegram). GitHub no guarda ninguna llave
+  de C Chat; si la casa entera cae, lo ve el monitor externo estado.urresta.com.
 
 · --export-page: imprime el index.html de la copia de respaldo (GitHub Pages),
   que carga los datos de la casa y, si no puede, los de fuera.
@@ -45,6 +48,16 @@ STATE_DIR = os.environ.get("CGUARD_STATUS_STATE", "/var/lib/cguard-status")
 OUT_DIR = os.environ.get("CGUARD_STATUS_OUT", "/data/docker/portal/html/estado-cguard")
 HQ_ENV = "/data/docker/hq/.env"
 HQ_HOOK = "http://127.0.0.1/api/hooks/cguard/{token}"
+# Plan B si la oficina no contesta: el Centinela (LXC 139) publica en C Chat,
+# grupo «Errores · CGuard Pro». Token = el del agente del Centinela del R620.
+CENTINELA_URL = "http://192.168.86.206:7070/aviso"
+CENTINELA_TOKEN_FILE = "/etc/cguard-status/centinela.token"
+# Ventana de mantenimiento semanal de CGuard (prod .19, cguard-mantenimiento.timer
+# miércoles 07:30 UTC): un corte corto ahí es esperado y no se avisa. Lo que siga
+# caído al cerrar la ventana sí avisa (se compara con el estado de antes).
+# Se puede cambiar en components.json: "quiet_windows": [{"weekday": 2, "start": "07:30", "end": "07:45"}]
+# (weekday: lunes=0 … domingo=6, horas UTC).
+QUIET_WINDOWS = [{"weekday": 2, "start": "07:30", "end": "07:45"}]
 HISTORY_DAYS = 90
 EXTERNAL_HISTORY_DAYS = 7
 INCIDENT_DAYS = 30
@@ -362,7 +375,7 @@ def overall(results, maint, manual):
     return "ok"
 
 
-# ── Avisos a la oficina (modo casa) y a Telegram (modo fuera) ───────────────
+# ── Avisos a la oficina → C Chat (sólo modo casa) ──────────────────────────
 
 def hq_token():
     try:
@@ -376,16 +389,69 @@ def hq_token():
 
 
 def hq_alert(token, severity, title, text):
+    """Hook de la oficina (HQ → C Chat «IT e infraestructura»). True si lo aceptó."""
     body = json.dumps({"kind": "alert", "severity": severity, "title": title, "text": text, "source": "cguard-status"}).encode()
     try:
-        fetch(HQ_HOOK.format(token=token), 6, method="POST", data=body, headers={"Content-Type": "application/json"})
+        code, _, _, _ = fetch(HQ_HOOK.format(token=token), 6, method="POST", data=body, headers={"Content-Type": "application/json"})
+        return 200 <= code < 300
     except Exception:
-        pass
+        return False
 
 
-def notify_transitions(state_dir, results, components, conf):
-    """Aviso a IT (hook de la oficina): caído/recuperado al cambiar, y «lento»
-    cuando lleva N minutos seguidos (y cuando deja de estarlo)."""
+def centinela_alert(text):
+    """Plan B: aviso directo a C Chat por el Centinela («Errores · CGuard Pro»)."""
+    try:
+        with open(CENTINELA_TOKEN_FILE, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+    except Exception:
+        return False
+    if not tok:
+        return False
+    body = json.dumps({"negocio": "cg", "texto": text}).encode()
+    code, _, _, err = fetch(CENTINELA_URL, 6, method="POST", data=body,
+                            headers={"Content-Type": "application/json", "Authorization": "Bearer " + tok})
+    if not 200 <= code < 300:
+        print(f"centinela: {err or code}", file=sys.stderr)
+    return 200 <= code < 300
+
+
+def send_alert(severity, title, text):
+    """Un aviso a C Chat: por la oficina y, si no contesta, por el Centinela."""
+    token = hq_token()
+    if token and hq_alert(token, severity, title, text):
+        return "hq"
+    if centinela_alert(f"{title}\n{text}"):
+        return "centinela"
+    print(f"aviso perdido (ni oficina ni Centinela): {title}", file=sys.stderr)
+    return None
+
+
+def _hhmm(v):
+    h, m = str(v).split(":")
+    return int(h) * 60 + int(m)
+
+
+def in_quiet_window(now, conf):
+    """¿Estamos en la ventana de mantenimiento semanal (UTC)? Fin no incluido."""
+    mins = now.hour * 60 + now.minute
+    for w in conf.get("quiet_windows", QUIET_WINDOWS) or []:
+        try:
+            if now.weekday() == int(w["weekday"]) and _hhmm(w["start"]) <= mins < _hhmm(w["end"]):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def notify_transitions(state_dir, results, components, conf, now=None):
+    """Aviso a IT (C Chat, por la oficina): caído/recuperado al cambiar, y «lento»
+    cuando lleva N minutos seguidos (y cuando deja de estarlo).
+    En la ventana de mantenimiento no se avisa ni se guarda el estado: al cerrar
+    la ventana se compara con el de antes, así que un corte que se arregló solo
+    no hace ruido y uno que sigue sí avisa."""
+    now = now or now_utc()
+    if in_quiet_window(now, conf):
+        return []
     path = os.path.join(state_dir, "last.json")
     last = read_json(path, {})
     # Compatibilidad con el fichero viejo ({id: state}).
@@ -420,31 +486,9 @@ def notify_transitions(state_dir, results, components, conf):
             slow_runs[cid] = 0
             slow_alerted[cid] = False
     write_atomic(path, json.dumps({"states": {r["id"]: r["state"] for r in results}, "slowRuns": slow_runs, "slowAlerted": slow_alerted}))
-    if not msgs:
-        return
-    token = hq_token()
-    if not token:
-        return
     for sev, title, text in msgs:
-        hq_alert(token, sev, title, text)
-
-
-def telegram(text):
-    """Un mensaje al tema de Alertas de la oficina, directo a Telegram (sin la casa)."""
-    tok = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
-    thread = os.environ.get("TELEGRAM_THREAD_ID")
-    if not tok or not chat:
-        print("telegram: sin credenciales; no se avisa", file=sys.stderr)
-        return False
-    payload = {"chat_id": chat, "text": text, "disable_web_page_preview": True}
-    if thread:
-        payload["message_thread_id"] = int(thread)
-    code, body, _, err = fetch(f"https://api.telegram.org/bot{tok}/sendMessage", 10, method="POST",
-                               data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-    if code != 200:
-        print(f"telegram: {err or code} {body[:120]}", file=sys.stderr)
-    return code == 200
+        send_alert(sev, title, text)
+    return msgs
 
 
 # ── Atom ────────────────────────────────────────────────────────────────────
@@ -832,7 +876,7 @@ def main_home():
     write_atomic(os.path.join(OUT_DIR, "status.json"), json.dumps(data, ensure_ascii=False))
     write_atomic(os.path.join(OUT_DIR, "feed.xml"), render_feed(data, conf))
     write_atomic(os.path.join(OUT_DIR, "index.html"), render_page(data, conf, "origin"))
-    notify_transitions(STATE_DIR, results, components, conf)
+    notify_transitions(STATE_DIR, results, components, conf, now)
     print(" ".join(f"{r['id']}={r['state']}" for r in results), "overall=" + data["overall"],
           "fuera=" + (external.get("overall", "?") if external else "sin datos"))
     return 0
@@ -852,7 +896,6 @@ def main_external(args):
     components = conf["components"]
     prev = read_json(state_path, {}) or {}
     runs = [r for r in (prev.get("runs") or []) if parse_iso(r.get("t")) and parse_iso(r["t"]) >= now - timedelta(days=EXTERNAL_HISTORY_DAYS)]
-    alerts = prev.get("alerts") or {}
 
     results = [probe(c, conf) for c in components]
     runs.append({"t": iso(now), "s": {r["id"]: r["state"] for r in results}})
@@ -895,41 +938,12 @@ def main_external(args):
         "origin": origin,
         "runs": runs,
         "notices": notices,
-        "alerts": alerts,
     }
 
-    # Avisos por Telegram, con memoria para no repetir.
-    names = {c["id"]: c["name"]["es"] for c in components}
-    public_url = conf.get("public_url", "https://status.cguardpro.com")
-    msgs = []
-    states = alerts.get("states") or {}
-    for r in results:
-        prev_state = states.get(r["id"])
-        if prev_state is not None and prev_state != r["state"] and ("down" in (prev_state, r["state"])):
-            caido = r["state"] == "down"
-            msgs.append(f"{'🔴' if caido else '🟢'} CGuard desde fuera: {names.get(r['id'], r['id'])} {'CAÍDO' if caido else 'recuperado'} ({r['detail']})\n{public_url}")
-    alerts["states"] = {r["id"]: r["state"] for r in results}
-    stale_now = not origin["fresh"]
-    if stale_now and not alerts.get("originStale"):
-        # Se avisa a la segunda corrida seguida (10 min), no por un pestañeo.
-        if alerts.get("originStaleSeen"):
-            alerts["originStale"] = True
-            msgs.append("🟠 status.cguardpro.com no se actualiza desde la casa"
-                        + (f" (última actualización {origin['generatedAt']})" if origin.get("generatedAt") else " (no responde)")
-                        + f". La copia de respaldo sigue midiendo desde fuera: {conf.get('backup_url', '')}")
-        alerts["originStaleSeen"] = True
-    elif not stale_now:
-        if alerts.get("originStale"):
-            msgs.append("🟢 status.cguardpro.com vuelve a actualizarse desde la casa.")
-        alerts["originStale"] = False
-        alerts["originStaleSeen"] = False
-    data["alerts"] = alerts
-    for m in msgs:
-        telegram(m)
-
+    # Sin avisos desde fuera (2026-12-31): los da la casa, a C Chat.
     write_atomic(out_path, json.dumps(data, ensure_ascii=False))
     print(" ".join(f"{r['id']}={r['state']}" for r in results), "overall=" + data["overall"],
-          "casa=" + ("fresca" if origin["fresh"] else "vieja" if origin["reachable"] else "no responde"), f"avisos={len(msgs)}")
+          "casa=" + ("fresca" if origin["fresh"] else "vieja" if origin["reachable"] else "no responde"))
     return 0
 
 

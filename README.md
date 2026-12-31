@@ -12,7 +12,7 @@ Qué hay aquí:
 | `cguard-status-probe.py` | La sonda (la misma que corre en casa), en modo `--external`. Sólo biblioteca estándar. |
 | `components.public.json` | Qué se vigila (sin direcciones de nuestra red). |
 | `index.html` | La página, generada con `--export-page`. |
-| `.github/workflows/probe.yml` | Cada 5 min: sondear, comprobar que la página principal está fresca, publicar `external.json`, avisar por Telegram. |
+| `.github/workflows/probe.yml` | Cada 5 min: sondear, comprobar que la página principal está fresca, publicar `external.json`. Sin avisos ni secretos: los avisos los da la casa, a C Chat. |
 
 Regla de cada sonda: código 2xx/3xx **y** el marcador en el cuerpo **y** ninguna huella de página rota del borde. Un fallo se confirma a los 3 segundos.
 
